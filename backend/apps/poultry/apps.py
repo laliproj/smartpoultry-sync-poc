@@ -1,0 +1,7 @@
+from django.apps import AppConfig
+
+
+class PoultryConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "apps.poultry"
+    verbose_name = "Poultry Management"
