@@ -301,3 +301,37 @@ cd backend && rm db.sqlite3 && python manage.py migrate
 # DevTools → Application → Storage → IndexedDB → SmartPoultryPoC → Delete database
 # Or:  DevTools → Console → indexedDB.deleteDatabase("SmartPoultryPoC")
 ```
+
+
+---
+
+## Task 1: Connect React Frontend to Django Synchronization Endpoint
+
+### Files Changed
+- `backend/apps/sync/serializers.py` *(created)*
+- `backend/apps/sync/views.py` *(created)*
+- `backend/apps/sync/urls.py` *(created)*
+- `backend/config/urls.py` *(updated)*
+
+### Brief Explanation of the Implementation
+- **Backend Sync Endpoints:** Implemented `SyncView` (`POST /api/sync/`) and `RecordListView` (`GET /api/records/`) in `backend/apps/sync/views.py`, with request/response validation in `backend/apps/sync/serializers.py`. `SyncView` processes incoming operations idempotently using `SyncOperation.objects.get_or_create(operation_id=...)` and returns `"created"`, `"duplicate_ignored"`, or `"error"` per record.
+- **URL Routing:** Wired `apps.sync.urls` under `/api/` in `backend/config/urls.py`.
+- **Frontend-Backend Communication:** The React frontend (`frontend/src/App.jsx`) sends `POST /api/sync/` and `GET /api/records/` requests directly to the Django backend, displays success/failure logs in the UI, and preserves existing IndexedDB (Dexie.js) outbox behavior.
+
+### Steps to Run and Test
+1. **Start PostgreSQL** and ensure `smartpoultry_db` is available.
+2. **Run the Django backend:**
+   ```bash
+   cd backend
+   .venv/bin/python manage.py migrate
+   .venv/bin/python manage.py runserver
+   ```
+3. **Run the React frontend** (in a second terminal):
+   ```bash
+   cd frontend
+   npm run dev
+   ```
+4. **Test in the browser:** Open `http://localhost:5173`, add a record to the outbox, and click **Sync Pending Queue Now**. Verify that the record appears in the **Server DB** table and updates to `synced` in the **Local IndexedDB Outbox**.
+
+### Remaining Issues / Blockers
+- **Authentication:** `SyncView` and `RecordListView` currently use `AllowAny` permission with a `user_id` string from the PoC frontend; JWT authentication (`apps.users`) is not yet enforced on `/api/sync/` or `/api/records/`.
