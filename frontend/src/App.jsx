@@ -33,9 +33,14 @@ function pushLog(msg) {
 }
 
 export default function App() {
-  // ── Identity state ──────────────────────────────────────────────────────────
+  // ── Identity & Auth state ───────────────────────────────────────────────────
   const [deviceId, setDeviceId] = useState(() => getOrCreateDeviceId());
-  const [userId, setUserId] = useState("user_A");
+  const [accessToken, setAccessToken] = useState(() => localStorage.getItem("smartpoultry_access_token") || "");
+  const [refreshToken, setRefreshToken] = useState(() => localStorage.getItem("smartpoultry_refresh_token") || "");
+  const [userId, setUserId] = useState(() => localStorage.getItem("smartpoultry_username") || "");
+  const [authUsername, setAuthUsername] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState("");
 
   // ── Network / test controls ─────────────────────────────────────────────────
   const [isOnline, setIsOnline] = useState(navigator.onLine);
@@ -69,21 +74,131 @@ export default function App() {
     setLocalRecords(all);
   }, []);
 
+  // ─── Auth helpers ───────────────────────────────────────────────────────────
+  const saveAuth = useCallback((username, access, refresh) => {
+    localStorage.setItem("smartpoultry_username", username);
+    localStorage.setItem("smartpoultry_access_token", access);
+    if (refresh) localStorage.setItem("smartpoultry_refresh_token", refresh);
+    setUserId(username);
+    setAccessToken(access);
+    if (refresh) setRefreshToken(refresh);
+    setAuthError("");
+  }, []);
+
+  const handleLogout = useCallback(() => {
+    localStorage.removeItem("smartpoultry_username");
+    localStorage.removeItem("smartpoultry_access_token");
+    localStorage.removeItem("smartpoultry_refresh_token");
+    setUserId("");
+    setAccessToken("");
+    setRefreshToken("");
+    setServerRecords([]);
+    log("👋 Logged out");
+  }, [log]);
+
+  const authFetch = useCallback(async (url, options = {}) => {
+    const token = localStorage.getItem("smartpoultry_access_token");
+    const headers = {
+      ...(options.headers || {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+    let res = await fetch(url, { ...options, headers });
+
+    if (res.status === 401) {
+      const refresh = localStorage.getItem("smartpoultry_refresh_token");
+      if (refresh) {
+        const refreshRes = await fetch(`${API_BASE}/auth/refresh/`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh }),
+        });
+        if (refreshRes.ok) {
+          const data = await refreshRes.json();
+          localStorage.setItem("smartpoultry_access_token", data.access);
+          setAccessToken(data.access);
+          res = await fetch(url, {
+            ...options,
+            headers: {
+              ...(options.headers || {}),
+              Authorization: `Bearer ${data.access}`,
+            },
+          });
+        } else {
+          handleLogout();
+        }
+      }
+    }
+    return res;
+  }, [handleLogout]);
+
+  const handleLogin = async (e) => {
+    e?.preventDefault();
+    setAuthError("");
+    try {
+      const res = await fetch(`${API_BASE}/auth/login/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: authUsername, password: authPassword }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data.detail || "Login failed");
+        return;
+      }
+      saveAuth(authUsername, data.access, data.refresh);
+      setAuthPassword("");
+      log(`🔐 Logged in as ${authUsername}`);
+    } catch {
+      setAuthError("Could not reach auth server");
+    }
+  };
+
+  const handleRegister = async () => {
+    setAuthError("");
+    try {
+      const res = await fetch(`${API_BASE}/auth/register/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: authUsername, password: authPassword }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(JSON.stringify(data));
+        return;
+      }
+      log(`🆕 Registered ${authUsername}, logging in…`);
+      await handleLogin();
+    } catch {
+      setAuthError("Could not reach auth server");
+    }
+  };
+
   // ─── Load server records ────────────────────────────────────────────────────
   const refreshServer = useCallback(async () => {
+    if (!localStorage.getItem("smartpoultry_access_token")) {
+      setServerRecords([]);
+      return;
+    }
     try {
-      const r = await fetch(`${API_BASE}/records/`);
+      const r = await authFetch(`${API_BASE}/records/`);
+      if (!r.ok) {
+        if (r.status === 401) log("🔒 Session expired — please log in again");
+        return;
+      }
       const data = await r.json();
       setServerRecords(data);
     } catch {
       log("⚠️  Could not reach server for GET /api/records/");
     }
-  }, [log]);
+  }, [authFetch, log]);
 
-  // ─── Initial load + online/offline listeners ─────────────────────────────────
   useEffect(() => {
     refreshLocal();
     refreshServer();
+  }, [accessToken, refreshLocal, refreshServer]);
+
+  // ─── Online/offline listeners ───────────────────────────────────────────────
+  useEffect(() => {
 
     const goOnline = () => {
       setIsOnline(true);
@@ -107,6 +222,10 @@ export default function App() {
   // ─── Core sync engine ────────────────────────────────────────────────────────
   const triggerSync = useCallback(async () => {
     if (syncing) return;
+    if (!userId || !localStorage.getItem("smartpoultry_access_token")) {
+      log("🔒 Please log in before syncing");
+      return;
+    }
     setSyncing(true);
     log("🔄 Sync started…");
 
@@ -133,13 +252,12 @@ export default function App() {
 
       const payload = pending.map((r) => ({
         operation_id: r.operation_id,
-        user_id: r.user_id,
         device_id: r.device_id,
         payload: r.payload,
         client_created_at: r.client_created_at,
       }));
 
-      const res = await fetch(`${API_BASE}/sync/`, {
+      const res = await authFetch(`${API_BASE}/sync/`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -175,12 +293,16 @@ export default function App() {
     setSyncing(false);
     await refreshLocal();
     await refreshServer();
-  }, [syncing, userId, log, refreshLocal, refreshServer]);
+  }, [syncing, userId, authFetch, log, refreshLocal, refreshServer]);
 
   useEffect(() => { triggerSyncRef.current = triggerSync; }, [triggerSync]);
 
   // ─── Create a new record ─────────────────────────────────────────────────────
   const handleCreate = async () => {
+    if (!userId) {
+      log("🔒 Please log in before creating a record");
+      return;
+    }
     const opId = generateUUID();
 
     // Wrong-clock toggle: send year 1999 or 2099 to prove server ignores it.
@@ -212,12 +334,11 @@ export default function App() {
   const handleResend = async (record) => {
     log(`🧪 Re-sending operation_id ${record.operation_id.slice(0, 8)}… to test idempotency…`);
     try {
-      const res = await fetch(`${API_BASE}/sync/`, {
+      const res = await authFetch(`${API_BASE}/sync/`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           operation_id: record.operation_id,
-          user_id: record.user_id,
           device_id: record.device_id,
           payload: record.payload,
           client_created_at: record.client_created_at,
@@ -258,16 +379,39 @@ export default function App() {
       {/* ── Identity Bar ─────────────────────────────────────────────────── */}
       <div style={{ ...S.card, marginBottom: 12 }}>
         <div style={S.row}>
-          <strong>User:</strong>
-          <select
-            style={S.input}
-            value={userId}
-            onChange={(e) => setUserId(e.target.value)}
-          >
-            <option value="user_A">user_A</option>
-            <option value="user_B">user_B</option>
-            <option value="user_C">user_C</option>
-          </select>
+          {userId && accessToken ? (
+            <>
+              <strong>User:</strong>
+              <span style={S.badge("#007bff")}>{userId}</span>
+              <button style={S.btn("#dc3545")} onClick={handleLogout}>
+                Logout
+              </button>
+            </>
+          ) : (
+            <form onSubmit={handleLogin} style={S.row}>
+              <strong>Auth:</strong>
+              <input
+                style={S.input}
+                placeholder="Username"
+                value={authUsername}
+                onChange={(e) => setAuthUsername(e.target.value)}
+                required
+              />
+              <input
+                style={S.input}
+                type="password"
+                placeholder="Password"
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                required
+              />
+              <button type="submit" style={S.btn("#28a745")}>Login</button>
+              <button type="button" style={S.btn("#17a2b8")} onClick={handleRegister}>
+                Register
+              </button>
+              {authError && <span style={{ color: "#dc3545", fontSize: 12 }}>{authError}</span>}
+            </form>
+          )}
 
           <strong style={{ marginLeft: 12 }}>Device ID:</strong>
           <code style={{ fontSize: 11 }}>{deviceId}</code>
